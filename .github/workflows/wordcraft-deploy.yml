@@ -1,0 +1,274 @@
+
+name: Update and Deploy WordCraft WASM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download latest WordCraft WASM release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(gh release view \
+            --repo storytold/wordcraft \
+            --json tagName --jq '.tagName')
+
+          echo "Downloading WordCraft ${VERSION}"
+
+          mkdir -p downloads
+
+          gh release download "$VERSION" \
+            --repo storytold/wordcraft \
+            --pattern "wordcraft-web-*.zip" \
+            --pattern "SHA256SUMS.txt" \
+            --dir downloads
+
+          echo "WORDCRAFT_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Verify download checksum
+        working-directory: downloads
+        run: |
+          sha256sum --check --ignore-missing SHA256SUMS.txt
+
+      - name: Extract and prepare website
+        run: |
+          mkdir -p extracted site
+
+          unzip -q downloads/wordcraft-web-*.zip -d extracted
+
+          INDEX=$(find extracted -type f -name index.html -print -quit)
+
+          if [ -z "$INDEX" ]; then
+            echo "Error: index.html not found"
+            exit 1
+          fi
+
+          cp -a "$(dirname "$INDEX")/." site/
+
+          touch site/.nojekyll
+          echo "$WORDCRAFT_VERSION" > site/version.txt
+
+          echo "Website files:"
+          ls -lah site/
+
+      - name: Add PWA installability
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/wordcraft-pwa
+
+          # Download the original WordCraft application icon.
+          gh api --method GET \
+            repos/storytold/wordcraft/contents/assets/app-icon/hicolor/512x512/apps/ai.storyteller.wordcraft.png \
+            -f ref="$WORDCRAFT_VERSION" --jq '.content' |
+            base64 --decode > site/wordcraft-pwa/icon-512.png
+
+          PYTHON=python3
+
+          if ! python3 -c 'import PIL' 2>/dev/null; then
+            python3 -m venv "$RUNNER_TEMP/wordcraft-pwa-venv"
+            PYTHON="$RUNNER_TEMP/wordcraft-pwa-venv/bin/python"
+            "$PYTHON" -m pip install --disable-pip-version-check Pillow
+          fi
+
+          "$PYTHON" - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          from html.parser import HTMLParser
+
+          site = Path("site")
+          icons = site / "wordcraft-pwa"
+
+          # Load the original upstream icon.
+          with Image.open(icons / "icon-512.png") as source:
+              artwork = source.convert("RGBA")
+
+          # Remove the existing transparent margins.
+          bounds = artwork.getchannel("A").getbbox()
+
+          if bounds is None:
+              raise ValueError("Upstream icon is fully transparent")
+
+          artwork = artwork.crop(bounds)
+
+          # Generate icons with a 10% transparent margin
+          # on each side, preserving the aspect ratio.
+          for name, size in [
+              ("icon-512.png", 512),
+              ("icon-192.png", 192),
+              ("apple-touch-icon.png", 180),
+          ]:
+              margin = (size + 9) // 10
+              inner_size = size - 2 * margin
+
+              resized = ImageOps.contain(
+                  artwork,
+                  (inner_size, inner_size),
+                  Image.Resampling.LANCZOS
+              )
+
+              canvas = Image.new(
+                  "RGBA", (size, size), (0, 0, 0, 0)
+              )
+
+              canvas.alpha_composite(
+                  resized,
+                  (
+                      (size - resized.width) // 2,
+                      (size - resized.height) // 2
+                  )
+              )
+
+              canvas.save(icons / name, optimize=True)
+
+              print(f"Generated {name} with {margin}px margin")
+
+          manifest = {
+              "id": "./",
+              "name": "WordCraft Web",
+              "short_name": "WordCraft",
+              "description": "A browser-based word processor and document editor.",
+              "start_url": "./",
+              "scope": "./",
+              "display": "standalone",
+              "background_color": "#f1f1f3",
+              "theme_color": "#2b47b5",
+              "icons": [
+                  {
+                      "src": "./wordcraft-pwa/icon-192.png",
+                      "sizes": "192x192",
+                      "type": "image/png",
+                      "purpose": "any"
+                  },
+                  {
+                      "src": "./wordcraft-pwa/icon-512.png",
+                      "sizes": "512x512",
+                      "type": "image/png",
+                      "purpose": "any"
+                  }
+              ]
+          }
+
+          index = site / "index.html"
+          html = index.read_text(encoding="utf-8")
+
+          metadata = """<!-- wordcraft-web-pwa:begin -->
+          <link rel="manifest" href="./wordcraft-pwa.webmanifest">
+          <link rel="icon" type="image/png" sizes="192x192" href="./wordcraft-pwa/icon-192.png">
+          <link rel="apple-touch-icon" sizes="180x180" href="./wordcraft-pwa/apple-touch-icon.png">
+          <meta name="theme-color" content="#2b47b5">
+          <!-- wordcraft-web-pwa:end -->
+          """
+
+          html = html.replace(metadata, "")
+
+          class ManifestDetector(HTMLParser):
+              found = False
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "link" and "manifest" in (
+                      attrs.get("rel") or ""
+                  ).lower().split():
+                      self.found = True
+
+          detector = ManifestDetector()
+          detector.feed(html)
+
+          if detector.found:
+              print("Upstream already provides a manifest.")
+          else:
+              head = re.search(r"</head\s*>", html, re.I)
+
+              if not head:
+                  raise ValueError("Missing closing head tag")
+
+              (site / "wordcraft-pwa.webmanifest").write_text(
+                  json.dumps(manifest, indent=2) + "\n",
+                  encoding="utf-8"
+              )
+
+              index.write_text(
+                  html[:head.start()] + metadata + html[head.start():],
+                  encoding="utf-8"
+              )
+
+              print("PWA installability metadata added")
+          PY
+
+      - name: Checkout repository for web publishing
+        uses: actions/checkout@v6
+        with:
+          path: web-branch
+
+      - name: Update web branch
+        run: |
+          cd web-branch
+
+          if git ls-remote --exit-code --heads origin web >/dev/null 2>&1; then
+            git fetch origin web
+            git checkout -B web FETCH_HEAD
+          else
+            git checkout --orphan web
+            git rm -rf --ignore-unmatch .
+            git clean -fdx
+          fi
+
+          rsync -a --delete --exclude='.git' ../site/ ./
+
+          # Split files exceeding GitHub's file size limit.
+          while IFS= read -r -d '' file; do
+            echo "Splitting oversized file: $file"
+            split -b 50M -d -a 4 -- "$file" "${file}.part-"
+            rm -- "$file"
+          done < <(find . -path './.git' -prune -o -type f -size +95M -print0)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Website is already up to date."
+          else
+            git commit -m "Update WordCraft to $WORDCRAFT_VERSION"
+            git push origin HEAD:web
+          fi
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Deployment summary
+        run: |
+          echo "## WordCraft deployed successfully" >> "$GITHUB_STEP_SUMMARY"
+          echo "Version: $WORDCRAFT_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "Website: ${{ steps.deployment.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"
